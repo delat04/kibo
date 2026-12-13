@@ -1,0 +1,1146 @@
+==============================================================================
+KIBO KPI STUDIO — SUPABASE SETUP (tables, functions, edge functions)
+==============================================================================
+Everything needed to run your own Supabase backend for KIBO KPI Studio.
+Part 3 is the exact SQL of supabase/migrations/ (the live database was built
+from these 6 files, in this order, nothing else).
+
+CONTENTS
+  1. Setup, step by step
+  2. Index: tables, SQL functions, triggers, cron jobs, edge functions
+  3. Full SQL definitions (run in order)
+
+==============================================================================
+1. SETUP, STEP BY STEP
+==============================================================================
+Requirements: Node 20+, a free Supabase project (Postgres 15+; built on 17),
+an OpenRouter API key (Claude models only). The Supabase CLI runs with npx.
+
+1.1  Create the project on supabase.com and note:
+       - Project ref        (Settings > General)
+       - Database password  (chosen at creation)
+       - API URL, anon key and service_role key (Settings > API)
+
+1.2  Copy .env.example to .env and fill it in. Never commit .env.
+       VITE_SUPABASE_URL=https://<ref>.supabase.co
+       VITE_SUPABASE_ANON_KEY=<anon key>
+       SUPABASE_PROJECT_REF=<ref>
+       SUPABASE_DB_PASSWORD=<db password>
+       OPENROUTER_API_KEY=<key>
+       CRON_SECRET=<random, e.g. node -e "console.log(require('crypto').randomBytes(32).toString('hex'))">
+       APP_PUBLIC_URL=<public URL of the app, or http://localhost:5173>
+
+1.3  Create the schema. EITHER with the CLI (recommended):
+         npx supabase login
+         npx supabase link --project-ref <ref> -p <db password>
+         npx supabase db push
+     OR paste each block of part 3 into the SQL editor, in order (001 → 006).
+
+1.4  Edge Function secrets (SUPABASE_URL, SUPABASE_ANON_KEY and
+     SUPABASE_SERVICE_ROLE_KEY are provided by Supabase automatically):
+         npx supabase secrets set \
+           OPENROUTER_API_KEY=<key> \
+           CRON_SECRET=<same value as in .env> \
+           APP_PUBLIC_URL=<app URL> \
+           AGENT_MASTER_MODEL=anthropic/claude-opus-5.5 \
+           AGENT_WORKER_MODEL=anthropic/claude-sonnet-5.5
+     Optional: OPENROUTER_BASE_URL (default https://openrouter.ai/api/v1).
+
+1.5  Deploy the edge functions (copies src/domain into the functions first):
+         npm run fn:deploy
+     supabase/config.toml already sets verify_jwt = false for agent-worker
+     (it is called by the database and checks the x-kibo-cron secret instead).
+
+1.6  Let the database wake the workers and run the cron jobs. In the SQL editor:
+         insert into private.config values
+           ('functions_url', 'https://<ref>.supabase.co/functions/v1'),
+           ('cron_secret',   '<same CRON_SECRET>')
+         on conflict (key) do update set value = excluded.value;
+     Without this row the agent still answers, but delegated tasks only start
+     when a worker is called by hand, and scheduled reports never run.
+
+1.7  Authentication (Authentication > URL Configuration):
+       - Site URL: the app URL
+       - Redirect URLs: the app URL and http://localhost:5173
+     Email sign-up is used. The FIRST account created becomes Administrateur;
+     later accounts start as Lecteur until an admin gives them a role
+     (Réglages > Rôles & accès).
+
+1.8  Run the app:
+         npm install
+         npm run dev            (http://localhost:5173)
+     Then import data from Données > Import (KIBO .xlsx workbook or .json backup).
+     Without VITE_SUPABASE_* the app runs in local mode (data in the browser, no agent).
+
+1.9  Frontend hosting (optional): npm run deploy builds dist/ and serves it as
+     Cloudflare Workers static assets (see wrangler.jsonc; npx wrangler login first).
+
+Font: Aeonik (UI text) is commercial and not in the repository. Put a licensed
+copy at public/fonts/Aeonik-Regular.ttf, or the UI falls back to sans-serif.
+
+==============================================================================
+2. INDEX
+==============================================================================
+TABLES (schema public unless noted)
+  Access and people
+    roles                 Custom roles: permissions text[] ('*' = admin), optional entity_scope
+    profiles              One row per auth user: email, name, role, linked team member
+    members               Team members (the people the KPI fiches are about)
+  Reference data
+    entities              Brands / companies of the group (id = display name)
+    networks              Social networks (LinkedIn, Facebook, Instagram, TikTok…)
+    targets               Team KPI targets (op min/max/range/up/info, a, b)
+    member_targets        Per-member KPI targets (override the team ones)
+    settings              Workspace settings (key → jsonb): company name, accent…
+  Data
+    records               Monthly fiches: type social|design, month YYYY-MM, entity,
+                          network, member, f (raw fields jsonb), notes, deliverables;
+                          soft delete (deleted_at); one per slot (unique index)
+    connectors            Future social API connections (no secrets stored here)
+    change_log            Audit log (before/after of every write) → undo / revert
+  Agent
+    agent_threads         Conversations (per user, with rolling summary)
+    agent_messages        Messages in OpenAI/OpenRouter format, UI data, model, usage
+    agent_tool_policies   Per tool (and optionally per role): auto | confirm | disabled
+    agent_actions         Write proposals of the agent: pending → applied / rejected /
+                          failed / undone / expired
+    agent_tasks           Worker queue: queued → running → succeeded / failed / cancelled /
+                          dead; lease, heartbeat, checkpoint, attempts, result
+    agent_task_events     Step log of each task
+    agent_usage           One row per Claude call: tokens, OpenRouter cost, Anthropic (BYOK) cost
+    user_prefs            Per-user preferences (dashboard layout)
+  Reports
+    report_docs           Report per kind (month / quarter / year) and period:
+                          text overrides + options (best posts, hidden slides…)
+    report_versions       Saved snapshots of a report
+    report_schedules      Scheduled automatic generation
+    report_shares         Public share links (random token, optional expiry)
+  private.config          functions_url and cron_secret used by pg_net / cron
+
+SQL FUNCTIONS
+  Permissions   perms_of, has_perm_for, has_perm, entity_allowed (used by RLS)
+  Auth          handle_new_user (creates the profile; first user = admin)
+  Audit / undo  audit_row, pk_of, revert_change, undo_change, undo_action
+  Housekeeping  touch_at, touch_updated (updated_at)
+  Import        import_legacy_state(jsonb)  (legacy single-row app state → tables)
+  Task queue    claim_task (FOR UPDATE SKIP LOCKED + lease), task_heartbeat,
+                task_checkpoint, task_yield, task_finish (retry with backoff),
+                reap_tasks (expired leases), cancel_task, retry_task,
+                on_task_queued + kick_worker (pg_net call to agent-worker)
+  Reports       report_save_version, get_shared_report(token), run_report_schedules
+  Usage         agent_usage_stats(days)  (totals, per day / model / use / user)
+  Config        private.cfg(key)
+
+TRIGGERS
+  on_auth_user_created (auth.users → handle_new_user), audit triggers on data
+  tables (installed in a loop in 001), report_docs_audit, *_touch (updated_at),
+  agent_tasks_kick (new task → wake a worker)
+
+CRON JOBS (pg_cron, created in 003)
+  kibo-reap-tasks          every minute     re-queue tasks whose worker died
+  kibo-report-schedules    hourly at :05    generate scheduled reports
+  kibo-expire-actions      every 15 min     pending agent proposals older than 7 days → expired
+
+EXTENSIONS  pgcrypto, pg_cron, pg_net (created by the migrations)
+REALTIME    supabase_realtime publication: records, members, entities, targets,
+            member_targets, settings (001); agent_actions, agent_tasks,
+            agent_task_events (002); report_docs (003)
+
+EDGE FUNCTIONS (supabase/functions, Deno)
+  agent-master    POST, user JWT. Body {thread_id?, message, attachments?, ui, mode}.
+                  Streams Server-Sent Events: thread, text, step, action, task, ui,
+                  artifact, error, done. Claude Opus with all the user's tools.
+  agent-worker    POST, no JWT; header x-kibo-cron: <CRON_SECRET>. Claims queued
+                  tasks and runs them with Claude Sonnet (heartbeat 20 s, lease 90 s,
+                  checkpoint after each step, yields when its time budget is spent).
+  agent-actions   POST, user JWT.
+                    {action_id, decision: apply|reject|undo}  decide on a proposal
+                    {op: 'openrouter_balance'}                admins: OpenRouter credits
+  _shared/        llm.ts (OpenRouter client), tools.ts (every agent tool),
+                  engine.ts, ctx.ts, prompts.ts, dataset.ts, usage.ts,
+                  domain/ (copy of src/domain, refreshed by npm run sync:domain)
+
+==============================================================================
+3. FULL SQL DEFINITIONS (run in this order)
+==============================================================================
+
+
+------------------------------------------------------------------------------
+-- FILE: supabase/migrations/20261125000001_core.sql
+------------------------------------------------------------------------------
+
+-- ════════════════════════════════════════════════════════════════
+-- KIBO KPI Studio — core schema
+-- Normalised data model (replaces the single kpi_state JSON row),
+-- admin-defined roles with permission sets, audit log + undo.
+-- ════════════════════════════════════════════════════════════════
+
+create extension if not exists pgcrypto;
+
+-- ── Roles & profiles ─────────────────────────────────────────────
+-- Permissions are plain strings; '*' means everything.
+--   data.read data.write data.delete data.import
+--   targets.write team.write entities.write settings.write roles.manage
+--   report.read report.write report.publish report.schedule
+--   agent.use agent.write agent.policy connectors.manage
+create table public.roles (
+  id          uuid primary key default gen_random_uuid(),
+  name        text not null unique,
+  description text not null default '',
+  permissions text[] not null default '{}',
+  is_system   boolean not null default false,
+  -- optional restriction of the role to some entities (null = all)
+  entity_scope text[],
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+
+insert into public.roles (name, description, permissions, is_system) values
+  ('Administrateur', 'Accès complet, gère les rôles et la politique de l’agent', array['*'], true),
+  ('Éditeur', 'Saisie, import, rapports et agent', array['data.read','data.write','data.import','report.read','report.write','agent.use','agent.write'], true),
+  ('Lecteur', 'Lecture des tableaux de bord et des rapports, agent en lecture seule', array['data.read','report.read','agent.use'], true);
+
+create table public.profiles (
+  id          uuid primary key references auth.users (id) on delete cascade,
+  email       text not null,
+  full_name   text not null default '',
+  role_id     uuid references public.roles (id) on delete set null,
+  member_id   text,                       -- links a login to a team member row
+  avatar_url  text,
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+
+-- First user to sign up becomes admin; the next ones get "Lecteur" until an admin changes it.
+create or replace function public.handle_new_user() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare v_role uuid;
+begin
+  if not exists (select 1 from public.profiles) then
+    select id into v_role from public.roles where name = 'Administrateur';
+  else
+    select id into v_role from public.roles where name = 'Lecteur';
+  end if;
+  insert into public.profiles (id, email, full_name, role_id)
+  values (new.id, new.email, coalesce(new.raw_user_meta_data->>'full_name', split_part(new.email, '@', 1)), v_role)
+  on conflict (id) do nothing;
+  return new;
+end $$;
+
+create trigger on_auth_user_created after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- Permission helpers (security definer so RLS policies can call them cheaply)
+create or replace function public.perms_of(p_user uuid) returns text[]
+language sql stable security definer set search_path = public as $$
+  select coalesce(r.permissions, '{}') from public.profiles p left join public.roles r on r.id = p.role_id where p.id = p_user
+$$;
+
+create or replace function public.has_perm_for(p_user uuid, p_perm text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce('*' = any(public.perms_of(p_user)) or p_perm = any(public.perms_of(p_user)), false)
+$$;
+
+create or replace function public.has_perm(p_perm text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select public.has_perm_for(auth.uid(), p_perm)
+$$;
+
+create or replace function public.entity_allowed(p_entity text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce(r.entity_scope is null or p_entity = any(r.entity_scope), true)
+  from public.profiles p left join public.roles r on r.id = p.role_id where p.id = auth.uid()
+$$;
+
+-- ── Reference data ───────────────────────────────────────────────
+create table public.members (
+  id          text primary key,
+  name        text not null,
+  role_label  text not null default '',
+  active      boolean not null default true,
+  sort        int not null default 0,
+  updated_by  uuid default auth.uid(),
+  updated_via uuid,                       -- agent_actions.id when written by the agent
+  updated_at  timestamptz not null default now()
+);
+
+create table public.entities (
+  id          text primary key,           -- canonical name, e.g. 'CFAC Group'
+  name        text not null,
+  active      boolean not null default true,
+  sort        int not null default 0,
+  updated_by  uuid default auth.uid(),
+  updated_via uuid,
+  updated_at  timestamptz not null default now()
+);
+
+create table public.networks (
+  id          text primary key,           -- 'LinkedIn' | 'Facebook' | 'Instagram' | 'TikTok' | …
+  name        text not null,
+  active      boolean not null default true,
+  sort        int not null default 0,
+  updated_by  uuid default auth.uid(),
+  updated_via uuid,
+  updated_at  timestamptz not null default now()
+);
+insert into public.networks (id, name, sort) values ('LinkedIn','LinkedIn',1),('Facebook','Facebook',2),('Instagram','Instagram',3),('TikTok','TikTok',4);
+
+create table public.targets (
+  kpi_key     text primary key,
+  op          text not null check (op in ('min','max','range','up','info')),
+  a           numeric,
+  b           numeric,
+  updated_by  uuid default auth.uid(),
+  updated_via uuid,
+  updated_at  timestamptz not null default now()
+);
+
+create table public.member_targets (
+  member_id   text not null references public.members (id) on delete cascade,
+  kpi_key     text not null,
+  op          text not null check (op in ('min','max','range','up','info')),
+  a           numeric,
+  b           numeric,
+  updated_by  uuid default auth.uid(),
+  updated_via uuid,
+  updated_at  timestamptz not null default now(),
+  primary key (member_id, kpi_key)
+);
+
+create table public.settings (
+  key         text primary key,
+  value       jsonb not null,
+  updated_by  uuid default auth.uid(),
+  updated_via uuid,
+  updated_at  timestamptz not null default now()
+);
+insert into public.settings (key, value) values ('company', '"KIBO"'), ('accent', '"#97865c"');
+
+-- ── Records (one row per month × entity × network × member) ──────
+create table public.records (
+  id           uuid primary key default gen_random_uuid(),
+  type         text not null check (type in ('social','design')),
+  month        text not null,             -- 'YYYY-MM'
+  entity       text not null,
+  network      text,                      -- social only
+  member       text,                      -- member display name (as in the legacy data)
+  f            jsonb not null default '{}',   -- raw field values (see src/domain/fields.js)
+  notes        text not null default '',
+  deliverables text not null default '',
+  source       text not null default 'manual',  -- manual | import | agent | connector:<provider>
+  created_by   uuid default auth.uid(),
+  updated_by   uuid default auth.uid(),
+  updated_via  uuid,
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now(),
+  deleted_at   timestamptz,
+  constraint records_network_ck check ((type = 'social') = (network is not null))
+);
+create unique index records_slot_uq on public.records (type, month, entity, coalesce(network, ''), coalesce(member, '')) where deleted_at is null;
+create index records_month_idx on public.records (month) where deleted_at is null;
+create index records_entity_idx on public.records (entity) where deleted_at is null;
+
+-- ── Connectors (future social APIs) ──────────────────────────────
+create table public.connectors (
+  id           uuid primary key default gen_random_uuid(),
+  provider     text not null,             -- meta | linkedin | tiktok | …
+  entity       text references public.entities (id) on delete cascade,
+  status       text not null default 'disconnected',
+  config       jsonb not null default '{}',   -- never secrets; tokens live in Vault
+  last_sync_at timestamptz,
+  created_at   timestamptz not null default now()
+);
+
+-- ── updated_at maintenance ───────────────────────────────────────
+create or replace function public.touch_updated() returns trigger language plpgsql as $$
+begin
+  new.updated_at := now();
+  if auth.uid() is not null then new.updated_by := auth.uid(); end if;
+  return new;
+end $$;
+
+do $$ declare t text; begin
+  foreach t in array array['roles','profiles','members','entities','networks','targets','member_targets','settings','records'] loop
+    execute format('create trigger %I_touch before update on public.%I for each row execute function public.touch_updated()', t, t);
+  end loop;
+end $$;
+-- roles/profiles have no updated_by column: give them a lighter trigger
+drop trigger roles_touch on public.roles;
+drop trigger profiles_touch on public.profiles;
+create or replace function public.touch_at() returns trigger language plpgsql as $$ begin new.updated_at := now(); return new; end $$;
+create trigger roles_touch before update on public.roles for each row execute function public.touch_at();
+create trigger profiles_touch before update on public.profiles for each row execute function public.touch_at();
+
+-- ════════════════════════════════════════════════════════════════
+-- Audit log + undo
+-- Every write on data tables lands in change_log with before/after
+-- images. Agent writes carry updated_via = agent_actions.id, so an
+-- entire agent action can be undone in one call.
+-- ════════════════════════════════════════════════════════════════
+create table public.change_log (
+  id          bigint generated always as identity primary key,
+  at          timestamptz not null default now(),
+  actor       uuid,
+  action_id   uuid,                       -- agent_actions.id (null = manual edit)
+  table_name  text not null,
+  row_pk      jsonb not null,             -- {"id": …} or composite
+  op          text not null check (op in ('INSERT','UPDATE','DELETE')),
+  before      jsonb,
+  after       jsonb,
+  undone_at   timestamptz,
+  undone_by   uuid
+);
+create index change_log_action_idx on public.change_log (action_id) where action_id is not null;
+create index change_log_at_idx on public.change_log (at desc);
+
+create or replace function public.pk_of(p_table text, p_row jsonb) returns jsonb language sql immutable as $$
+  select case p_table
+    when 'member_targets' then jsonb_build_object('member_id', p_row->'member_id', 'kpi_key', p_row->'kpi_key')
+    when 'targets' then jsonb_build_object('kpi_key', p_row->'kpi_key')
+    when 'settings' then jsonb_build_object('key', p_row->'key')
+    else jsonb_build_object('id', p_row->'id') end
+$$;
+
+create or replace function public.audit_row() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare v_old jsonb; v_new jsonb; v_row jsonb;
+begin
+  if current_setting('kibo.skip_audit', true) = 'on' then return coalesce(new, old); end if;
+  v_old := case when tg_op <> 'INSERT' then to_jsonb(old) end;
+  v_new := case when tg_op <> 'DELETE' then to_jsonb(new) end;
+  v_row := coalesce(v_new, v_old);
+  -- ignore no-op updates
+  if tg_op = 'UPDATE' and (v_old - 'updated_at' - 'updated_by' - 'updated_via') = (v_new - 'updated_at' - 'updated_by' - 'updated_via') then
+    return new;
+  end if;
+  insert into public.change_log (actor, action_id, table_name, row_pk, op, before, after)
+  values (coalesce(auth.uid(), (v_row->>'updated_by')::uuid), (v_new->>'updated_via')::uuid, tg_table_name, public.pk_of(tg_table_name, v_row), tg_op, v_old, v_new);
+  return coalesce(new, old);
+end $$;
+
+do $$ declare t text; begin
+  foreach t in array array['members','entities','networks','targets','member_targets','settings','records'] loop
+    execute format('create trigger %I_audit after insert or update or delete on public.%I for each row execute function public.audit_row()', t, t);
+  end loop;
+end $$;
+
+-- Restore one change (generic over the audited tables).
+create or replace function public.revert_change(p_change bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare c public.change_log; v_where text; v_cols text; k text;
+begin
+  select * into c from public.change_log where id = p_change for update;
+  if c.id is null or c.undone_at is not null then return; end if;
+
+  select string_agg(format('%I = %L', key, value #>> '{}'), ' and ') into v_where from jsonb_each(c.row_pk);
+
+  perform set_config('kibo.skip_audit', 'on', true);
+  if c.op = 'INSERT' then
+    execute format('delete from public.%I where %s', c.table_name, v_where);
+  elsif c.op = 'DELETE' then
+    execute format('insert into public.%I select * from jsonb_populate_record(null::public.%I, %L)', c.table_name, c.table_name, c.before);
+  else
+    select string_agg(format('%I = r.%I', key, key), ', ') into v_cols
+      from jsonb_object_keys(c.before) as key where key not in (select jsonb_object_keys(c.row_pk));
+    execute format('update public.%I t set %s from jsonb_populate_record(null::public.%I, %L) r where %s',
+      c.table_name, v_cols, c.table_name, c.before,
+      (select string_agg(format('t.%I = %L', key, value #>> '{}'), ' and ') from jsonb_each(c.row_pk)));
+  end if;
+  perform set_config('kibo.skip_audit', 'off', true);
+
+  update public.change_log set undone_at = now(), undone_by = auth.uid() where id = p_change;
+end $$;
+
+-- Undo a manual change (caller must be allowed to write that table).
+create or replace function public.undo_change(p_change bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare c public.change_log;
+begin
+  select * into c from public.change_log where id = p_change;
+  if c.id is null then raise exception 'change % not found', p_change; end if;
+  if not (public.has_perm('data.write') and (c.actor = auth.uid() or public.has_perm('*'))) then
+    raise exception 'not allowed to undo this change';
+  end if;
+  perform public.revert_change(p_change);
+end $$;
+
+-- ── Row level security ──────────────────────────────────────────
+alter table public.roles enable row level security;
+alter table public.profiles enable row level security;
+alter table public.members enable row level security;
+alter table public.entities enable row level security;
+alter table public.networks enable row level security;
+alter table public.targets enable row level security;
+alter table public.member_targets enable row level security;
+alter table public.settings enable row level security;
+alter table public.records enable row level security;
+alter table public.connectors enable row level security;
+alter table public.change_log enable row level security;
+
+create policy roles_read on public.roles for select to authenticated using (true);
+create policy roles_write on public.roles for all to authenticated using (public.has_perm('roles.manage')) with check (public.has_perm('roles.manage'));
+
+create policy profiles_read on public.profiles for select to authenticated using (true);
+create policy profiles_self on public.profiles for update to authenticated
+  using (id = auth.uid()) with check (id = auth.uid() and role_id is not distinct from (select role_id from public.profiles where id = auth.uid()));
+create policy profiles_admin on public.profiles for all to authenticated using (public.has_perm('roles.manage')) with check (public.has_perm('roles.manage'));
+
+create policy members_read on public.members for select to authenticated using (public.has_perm('data.read'));
+create policy members_write on public.members for all to authenticated using (public.has_perm('team.write')) with check (public.has_perm('team.write'));
+create policy entities_read on public.entities for select to authenticated using (public.has_perm('data.read') and public.entity_allowed(id));
+create policy entities_write on public.entities for all to authenticated using (public.has_perm('entities.write')) with check (public.has_perm('entities.write'));
+create policy networks_read on public.networks for select to authenticated using (public.has_perm('data.read'));
+create policy networks_write on public.networks for all to authenticated using (public.has_perm('entities.write')) with check (public.has_perm('entities.write'));
+create policy targets_read on public.targets for select to authenticated using (public.has_perm('data.read'));
+create policy targets_write on public.targets for all to authenticated using (public.has_perm('targets.write')) with check (public.has_perm('targets.write'));
+create policy mtargets_read on public.member_targets for select to authenticated using (public.has_perm('data.read'));
+create policy mtargets_write on public.member_targets for all to authenticated using (public.has_perm('targets.write')) with check (public.has_perm('targets.write'));
+create policy settings_read on public.settings for select to authenticated using (true);
+create policy settings_write on public.settings for all to authenticated using (public.has_perm('settings.write')) with check (public.has_perm('settings.write'));
+
+create policy records_read on public.records for select to authenticated
+  using (public.has_perm('data.read') and public.entity_allowed(entity));
+create policy records_insert on public.records for insert to authenticated
+  with check (public.has_perm('data.write') and public.entity_allowed(entity));
+create policy records_update on public.records for update to authenticated
+  using (public.has_perm('data.write') and public.entity_allowed(entity))
+  with check (public.has_perm('data.write') and public.entity_allowed(entity) and (deleted_at is null or public.has_perm('data.delete')));
+create policy records_delete on public.records for delete to authenticated using (public.has_perm('data.delete'));
+
+create policy connectors_read on public.connectors for select to authenticated using (public.has_perm('data.read'));
+create policy connectors_write on public.connectors for all to authenticated using (public.has_perm('connectors.manage')) with check (public.has_perm('connectors.manage'));
+
+create policy change_log_read on public.change_log for select to authenticated using (actor = auth.uid() or public.has_perm('*'));
+
+-- ── Realtime ────────────────────────────────────────────────────
+alter publication supabase_realtime add table public.records, public.members, public.entities, public.targets, public.member_targets, public.settings;
+
+-- ── One-time migration from the legacy kpi_state JSON blob ──────
+-- Usage (SQL editor, as service role): select public.import_legacy_state('<json>'::jsonb);
+create or replace function public.import_legacy_state(p jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare r jsonb; n_rec int := 0; m jsonb; e text; k text;
+begin
+  for m in select * from jsonb_array_elements(coalesce(p->'members', '[]')) loop
+    insert into public.members (id, name, role_label) values (m->>'id', m->>'name', coalesce(m->>'role', ''))
+    on conflict (id) do update set name = excluded.name, role_label = excluded.role_label;
+  end loop;
+  for e in select * from jsonb_array_elements_text(coalesce(p->'entities', '[]')) loop
+    insert into public.entities (id, name) values (e, e) on conflict (id) do nothing;
+  end loop;
+  for k in select * from jsonb_object_keys(coalesce(p->'targets', '{}')) loop
+    insert into public.targets (kpi_key, op, a, b) values (k, p->'targets'->k->>'op', (p->'targets'->k->>'a')::numeric, (p->'targets'->k->>'b')::numeric)
+    on conflict (kpi_key) do update set op = excluded.op, a = excluded.a, b = excluded.b;
+  end loop;
+  for r in select * from jsonb_array_elements(coalesce(p->'social', '[]') || coalesce(p->'design', '[]')) loop
+    insert into public.records (type, month, entity, network, member, f, notes, deliverables, source)
+    values (coalesce(r->>'type', case when r ? 'network' then 'social' else 'design' end), r->>'month', r->>'entity',
+            nullif(r->>'network', ''), nullif(r->>'member', ''), coalesce(r->'f', '{}'), coalesce(r->>'notes', ''),
+            coalesce(r->>'deliverables', ''), 'import')
+    on conflict do nothing;
+    n_rec := n_rec + 1;
+  end loop;
+  return jsonb_build_object('records', n_rec);
+end $$;
+revoke execute on function public.import_legacy_state(jsonb) from public, anon, authenticated;
+
+
+------------------------------------------------------------------------------
+-- FILE: supabase/migrations/20261125000002_agent.sql
+------------------------------------------------------------------------------
+
+-- ════════════════════════════════════════════════════════════════
+-- Agent layer: master/worker orchestration
+--
+--   agent_threads / agent_messages  conversation (context lives with the master)
+--   agent_actions                   every write the agent wants to make:
+--                                   pending → applied | rejected | failed → undone
+--   agent_tool_policies             admin choice per tool (and optionally per role):
+--                                   auto | confirm | disabled
+--   agent_tasks                     the worker queue. A worker claims a task with a
+--                                   lease, heartbeats to extend it, and writes a
+--                                   checkpoint after every step. If it dies, the lease
+--                                   expires, the reaper re-queues the task and the
+--                                   next worker resumes from the checkpoint.
+--   agent_task_events               step/heartbeat/log stream (realtime → task tray)
+-- ════════════════════════════════════════════════════════════════
+
+create table public.agent_threads (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  title       text not null default 'Nouvelle conversation',
+  summary     text,                         -- rolling summary written by the master when the thread grows
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+create index agent_threads_user_idx on public.agent_threads (user_id, updated_at desc);
+
+create table public.agent_messages (
+  id          uuid primary key default gen_random_uuid(),
+  thread_id   uuid not null references public.agent_threads (id) on delete cascade,
+  role        text not null check (role in ('user','assistant','tool')),
+  content     jsonb not null,               -- OpenAI-compatible message (OpenRouter) incl. tool_calls
+  ui          jsonb,                        -- display data: steps, artifacts, attachments, ui snapshot digest
+  model       text,
+  usage       jsonb,
+  created_at  timestamptz not null default now()
+);
+create index agent_messages_thread_idx on public.agent_messages (thread_id, created_at);
+
+create table public.agent_tool_policies (
+  id          uuid primary key default gen_random_uuid(),
+  role_id     uuid references public.roles (id) on delete cascade,   -- null = default for everyone
+  tool        text not null,
+  mode        text not null check (mode in ('auto','confirm','disabled')),
+  updated_by  uuid default auth.uid(),
+  updated_at  timestamptz not null default now()
+);
+create unique index agent_tool_policies_uq on public.agent_tool_policies (coalesce(role_id, '00000000-0000-0000-0000-000000000000'::uuid), tool);
+
+create table public.agent_actions (
+  id          uuid primary key default gen_random_uuid(),
+  thread_id   uuid references public.agent_threads (id) on delete set null,
+  task_id     uuid,
+  user_id     uuid not null,                -- on whose behalf (permissions are checked for this user)
+  tool        text not null,
+  args        jsonb not null,
+  title       text not null,                -- human summary: « Mettre à jour la cible du taux d’engagement »
+  preview     jsonb not null default '{}',  -- {changes:[{table,label,field,before,after}]}
+  mode        text not null check (mode in ('auto','confirm')),
+  status      text not null default 'pending' check (status in ('pending','applied','rejected','failed','undone','expired')),
+  result      jsonb,
+  error       text,
+  decided_by  uuid,
+  decided_at  timestamptz,
+  created_at  timestamptz not null default now()
+);
+create index agent_actions_thread_idx on public.agent_actions (thread_id, created_at);
+create index agent_actions_pending_idx on public.agent_actions (user_id) where status = 'pending';
+
+create table public.agent_tasks (
+  id             uuid primary key default gen_random_uuid(),
+  thread_id      uuid references public.agent_threads (id) on delete cascade,
+  parent_id      uuid references public.agent_tasks (id) on delete cascade,
+  user_id        uuid not null,
+  title          text not null,
+  goal           text not null,             -- self-contained brief written by the master
+  tools          text[] not null,           -- allow-list handed to the worker
+  input          jsonb not null default '{}',   -- context slice the master chose to pass
+  status         text not null default 'queued'
+                   check (status in ('queued','running','succeeded','failed','cancelled','dead')),
+  priority       int not null default 0,
+  attempts       int not null default 0,
+  max_attempts   int not null default 4,
+  worker_id      text,
+  lease_until    timestamptz,
+  heartbeat_at   timestamptz,
+  checkpoint     jsonb,                      -- {step, messages, partial, notes}
+  progress       numeric not null default 0 check (progress between 0 and 1),
+  progress_label text,
+  result         jsonb,
+  error          text,
+  run_after      timestamptz not null default now(),
+  created_at     timestamptz not null default now(),
+  started_at     timestamptz,
+  finished_at    timestamptz
+);
+create index agent_tasks_ready_idx on public.agent_tasks (priority desc, created_at) where status = 'queued';
+create index agent_tasks_thread_idx on public.agent_tasks (thread_id, created_at);
+create index agent_tasks_lease_idx on public.agent_tasks (lease_until) where status = 'running';
+
+create table public.agent_task_events (
+  id         bigint generated always as identity primary key,
+  task_id    uuid not null references public.agent_tasks (id) on delete cascade,
+  at         timestamptz not null default now(),
+  kind       text not null check (kind in ('claimed','heartbeat','step','checkpoint','retry','error','done','log')),
+  data       jsonb not null default '{}'
+);
+create index agent_task_events_task_idx on public.agent_task_events (task_id, id);
+
+-- ── Queue primitives (called by the worker with the service role) ─
+-- Claim the next ready task, or resume a specific one. SKIP LOCKED makes
+-- concurrent workers safe; the lease is the crash detector.
+create or replace function public.claim_task(p_worker text, p_lease_seconds int default 90, p_task uuid default null)
+returns public.agent_tasks
+language plpgsql security definer set search_path = public as $$
+declare t public.agent_tasks;
+begin
+  select * into t from public.agent_tasks
+   where status = 'queued' and run_after <= now() and (p_task is null or id = p_task)
+   order by priority desc, created_at
+   for update skip locked limit 1;
+  if t.id is null then return null; end if;
+
+  update public.agent_tasks
+     set status = 'running', worker_id = p_worker, attempts = attempts + 1,
+         lease_until = now() + make_interval(secs => p_lease_seconds), heartbeat_at = now(),
+         started_at = coalesce(started_at, now())
+   where id = t.id returning * into t;
+  insert into public.agent_task_events (task_id, kind, data)
+  values (t.id, 'claimed', jsonb_build_object('worker', p_worker, 'attempt', t.attempts, 'resume_step', t.checkpoint->'step'));
+  return t;
+end $$;
+
+-- Heartbeat: extends the lease only if this worker still owns the task.
+-- Returns false when the task was cancelled or stolen, so the worker stops.
+create or replace function public.task_heartbeat(p_task uuid, p_worker text, p_progress numeric default null, p_label text default null, p_lease_seconds int default 90)
+returns boolean
+language plpgsql security definer set search_path = public as $$
+declare ok boolean;
+begin
+  update public.agent_tasks
+     set heartbeat_at = now(), lease_until = now() + make_interval(secs => p_lease_seconds),
+         progress = coalesce(p_progress, progress), progress_label = coalesce(p_label, progress_label)
+   where id = p_task and worker_id = p_worker and status = 'running'
+  returning true into ok;
+  if coalesce(ok, false) then
+    insert into public.agent_task_events (task_id, kind, data) values (p_task, 'heartbeat', jsonb_build_object('progress', p_progress, 'label', p_label));
+  end if;
+  return coalesce(ok, false);
+end $$;
+
+-- Checkpoint: the worker's buffer. Written after every completed step so a
+-- crash loses at most the step in flight.
+create or replace function public.task_checkpoint(p_task uuid, p_worker text, p_checkpoint jsonb, p_progress numeric default null, p_label text default null)
+returns boolean
+language plpgsql security definer set search_path = public as $$
+declare ok boolean;
+begin
+  update public.agent_tasks
+     set checkpoint = p_checkpoint, heartbeat_at = now(), lease_until = greatest(lease_until, now() + interval '60 seconds'),
+         progress = coalesce(p_progress, progress), progress_label = coalesce(p_label, progress_label)
+   where id = p_task and worker_id = p_worker and status = 'running'
+  returning true into ok;
+  if coalesce(ok, false) then
+    insert into public.agent_task_events (task_id, kind, data) values (p_task, 'checkpoint', jsonb_build_object('step', p_checkpoint->'step', 'label', p_label));
+  end if;
+  return coalesce(ok, false);
+end $$;
+
+-- Yield: the worker hit its time budget; put the task back with its checkpoint
+-- so the next invocation continues where it left off (does not burn an attempt).
+create or replace function public.task_yield(p_task uuid, p_worker text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  update public.agent_tasks set status = 'queued', worker_id = null, lease_until = null, attempts = greatest(attempts - 1, 0)
+   where id = p_task and worker_id = p_worker and status = 'running';
+end $$;
+
+create or replace function public.task_finish(p_task uuid, p_worker text, p_status text, p_result jsonb default null, p_error text default null)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare t public.agent_tasks;
+begin
+  select * into t from public.agent_tasks where id = p_task for update;
+  if t.worker_id is distinct from p_worker or t.status <> 'running' then return; end if;
+
+  if p_status = 'failed' and t.attempts < t.max_attempts then
+    -- transient failure: back off and retry from the checkpoint
+    update public.agent_tasks set status = 'queued', worker_id = null, lease_until = null, error = p_error,
+           run_after = now() + make_interval(secs => least(300, 5 * power(2, t.attempts)::int))
+     where id = p_task;
+    insert into public.agent_task_events (task_id, kind, data) values (p_task, 'retry', jsonb_build_object('error', p_error, 'attempt', t.attempts));
+  else
+    update public.agent_tasks
+       set status = case when p_status = 'failed' then 'dead' else p_status end,
+           result = p_result, error = p_error, progress = case when p_status = 'succeeded' then 1 else progress end,
+           finished_at = now(), lease_until = null
+     where id = p_task;
+    insert into public.agent_task_events (task_id, kind, data) values (p_task, 'done', jsonb_build_object('status', p_status, 'error', p_error));
+  end if;
+end $$;
+
+-- Reaper: tasks whose lease expired (worker crashed / timed out) go back to the
+-- queue with their checkpoint intact, or die after max_attempts.
+create or replace function public.reap_tasks() returns int
+language plpgsql security definer set search_path = public as $$
+declare n int := 0; t record;
+begin
+  for t in select id, attempts, max_attempts from public.agent_tasks where status = 'running' and lease_until < now() for update skip locked loop
+    if t.attempts >= t.max_attempts then
+      update public.agent_tasks set status = 'dead', error = coalesce(error, 'worker lost (lease expired)'), finished_at = now() where id = t.id;
+      insert into public.agent_task_events (task_id, kind, data) values (t.id, 'done', '{"status":"dead","reason":"lease expired"}');
+    else
+      update public.agent_tasks set status = 'queued', worker_id = null, lease_until = null where id = t.id;
+      insert into public.agent_task_events (task_id, kind, data) values (t.id, 'retry', '{"reason":"lease expired"}');
+    end if;
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+revoke execute on function public.claim_task(text, int, uuid), public.task_heartbeat(uuid, text, numeric, text, int),
+  public.task_checkpoint(uuid, text, jsonb, numeric, text), public.task_yield(uuid, text),
+  public.task_finish(uuid, text, text, jsonb, text), public.reap_tasks() from public, anon, authenticated;
+
+-- User-facing: cancel / retry own tasks
+create or replace function public.cancel_task(p_task uuid) returns void
+language sql security definer set search_path = public as $$
+  update public.agent_tasks set status = 'cancelled', finished_at = now(), lease_until = null
+   where id = p_task and user_id = auth.uid() and status in ('queued','running');
+$$;
+create or replace function public.retry_task(p_task uuid) returns void
+language sql security definer set search_path = public as $$
+  update public.agent_tasks set status = 'queued', attempts = 0, error = null, run_after = now(), finished_at = null
+   where id = p_task and user_id = auth.uid() and status in ('failed','dead','cancelled');
+$$;
+
+-- Undo every change an applied agent action made (reverse order).
+create or replace function public.undo_action(p_action uuid) returns int
+language plpgsql security definer set search_path = public as $$
+declare a public.agent_actions; c record; n int := 0;
+begin
+  select * into a from public.agent_actions where id = p_action for update;
+  if a.id is null then raise exception 'action not found'; end if;
+  if a.status <> 'applied' then raise exception 'action is %, not applied', a.status; end if;
+  if not (a.user_id = auth.uid() or public.has_perm('*')) then raise exception 'not allowed'; end if;
+  for c in select id from public.change_log where action_id = p_action and undone_at is null order by id desc loop
+    perform public.revert_change(c.id); n := n + 1;
+  end loop;
+  update public.agent_actions set status = 'undone', decided_by = auth.uid(), decided_at = now() where id = p_action;
+  return n;
+end $$;
+
+-- ── RLS ─────────────────────────────────────────────────────────
+alter table public.agent_threads enable row level security;
+alter table public.agent_messages enable row level security;
+alter table public.agent_tool_policies enable row level security;
+alter table public.agent_actions enable row level security;
+alter table public.agent_tasks enable row level security;
+alter table public.agent_task_events enable row level security;
+
+create policy threads_own on public.agent_threads for all to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
+create policy messages_own on public.agent_messages for select to authenticated
+  using (exists (select 1 from public.agent_threads t where t.id = thread_id and t.user_id = auth.uid()));
+create policy policies_read on public.agent_tool_policies for select to authenticated using (true);
+create policy policies_write on public.agent_tool_policies for all to authenticated using (public.has_perm('agent.policy')) with check (public.has_perm('agent.policy'));
+create policy actions_own on public.agent_actions for select to authenticated using (user_id = auth.uid() or public.has_perm('*'));
+create policy tasks_own on public.agent_tasks for select to authenticated using (user_id = auth.uid());
+create policy task_events_own on public.agent_task_events for select to authenticated
+  using (exists (select 1 from public.agent_tasks t where t.id = task_id and t.user_id = auth.uid()));
+
+alter publication supabase_realtime add table public.agent_actions, public.agent_tasks, public.agent_task_events;
+
+-- Defaults: reads are free (no policy needed); writes need confirmation unless an admin flips them.
+insert into public.agent_tool_policies (role_id, tool, mode) values
+  (null, 'records_upsert', 'confirm'), (null, 'records_delete', 'confirm'), (null, 'records_bulk_upsert', 'confirm'),
+  (null, 'targets_set', 'confirm'), (null, 'member_targets_set', 'confirm'),
+  (null, 'members_upsert', 'confirm'), (null, 'entities_upsert', 'confirm'),
+  (null, 'report_section_update', 'auto'), (null, 'report_version_save', 'confirm'),
+  (null, 'report_schedule_set', 'confirm'), (null, 'report_share_create', 'confirm'),
+  (null, 'settings_update', 'confirm');
+
+
+------------------------------------------------------------------------------
+-- FILE: supabase/migrations/20261125000003_reports_cron.sql
+------------------------------------------------------------------------------
+
+-- ════════════════════════════════════════════════════════════════
+-- Reports (live WYSIWYG doc per period, frozen versions, schedules,
+-- share links) + background plumbing (pg_cron, pg_net).
+-- ════════════════════════════════════════════════════════════════
+
+create table public.report_docs (
+  id          uuid primary key default gen_random_uuid(),
+  kind        text not null check (kind in ('month','quarter','year')),
+  period_key  text not null,                 -- '2026-10' | '2026-Q3' | '2026'
+  overrides   jsonb not null default '{}',   -- {sectionKey: html} user/agent text edits
+  options     jsonb not null default '{}',   -- {hiddenSlides:[], posts:[…], order:[…]}
+  updated_by  uuid default auth.uid(),
+  updated_via uuid,
+  updated_at  timestamptz not null default now(),
+  unique (kind, period_key)
+);
+
+create table public.report_versions (
+  id          uuid primary key default gen_random_uuid(),
+  doc_id      uuid not null references public.report_docs (id) on delete cascade,
+  version     int not null,
+  label       text not null default '',
+  status      text not null default 'final' check (status in ('draft','final')),
+  source      text not null default 'manual' check (source in ('manual','schedule','agent')),
+  overrides   jsonb not null,
+  options     jsonb not null default '{}',
+  snapshot    jsonb not null,                -- frozen computed data used to render this version
+  created_by  uuid default auth.uid(),
+  created_at  timestamptz not null default now(),
+  unique (doc_id, version)
+);
+
+create table public.report_schedules (
+  id          uuid primary key default gen_random_uuid(),
+  kind        text not null check (kind in ('month','quarter','year')),
+  day_of_month int not null default 2 check (day_of_month between 1 and 28),
+  hour_utc    int not null default 6 check (hour_utc between 0 and 23),
+  enabled     boolean not null default true,
+  owner_id    uuid not null default auth.uid(),
+  last_run_at timestamptz,
+  created_at  timestamptz not null default now(),
+  unique (kind)
+);
+
+create table public.report_shares (
+  token       text primary key default translate(encode(extensions.gen_random_bytes(18), 'base64'), '+/', '-_'),
+  version_id  uuid not null references public.report_versions (id) on delete cascade,
+  expires_at  timestamptz,
+  revoked_at  timestamptz,
+  views       int not null default 0,
+  created_by  uuid default auth.uid(),
+  created_at  timestamptz not null default now()
+);
+
+create trigger report_docs_touch before update on public.report_docs for each row execute function public.touch_updated();
+create trigger report_docs_audit after insert or update or delete on public.report_docs for each row execute function public.audit_row();
+
+alter table public.report_docs enable row level security;
+alter table public.report_versions enable row level security;
+alter table public.report_schedules enable row level security;
+alter table public.report_shares enable row level security;
+
+create policy rdocs_read on public.report_docs for select to authenticated using (public.has_perm('report.read'));
+create policy rdocs_write on public.report_docs for all to authenticated using (public.has_perm('report.write')) with check (public.has_perm('report.write'));
+create policy rver_read on public.report_versions for select to authenticated using (public.has_perm('report.read'));
+create policy rver_write on public.report_versions for insert to authenticated with check (public.has_perm('report.write'));
+create policy rver_delete on public.report_versions for delete to authenticated using (public.has_perm('report.publish'));
+create policy rsched_read on public.report_schedules for select to authenticated using (public.has_perm('report.read'));
+create policy rsched_write on public.report_schedules for all to authenticated using (public.has_perm('report.schedule')) with check (public.has_perm('report.schedule'));
+create policy rshare_read on public.report_shares for select to authenticated using (public.has_perm('report.read'));
+create policy rshare_write on public.report_shares for all to authenticated using (public.has_perm('report.publish')) with check (public.has_perm('report.publish'));
+
+-- Save a version atomically with the next version number.
+create or replace function public.report_save_version(p_doc uuid, p_label text, p_snapshot jsonb, p_status text default 'final', p_source text default 'manual')
+returns public.report_versions
+language plpgsql security invoker set search_path = public as $$
+declare d public.report_docs; v public.report_versions;
+begin
+  select * into d from public.report_docs where id = p_doc;
+  if d.id is null then raise exception 'report doc not found'; end if;
+  insert into public.report_versions (doc_id, version, label, status, source, overrides, options, snapshot)
+  values (p_doc, coalesce((select max(version) from public.report_versions where doc_id = p_doc), 0) + 1,
+          coalesce(p_label, ''), p_status, p_source, d.overrides, d.options, p_snapshot)
+  returning * into v;
+  return v;
+end $$;
+
+-- Public share link: anon can read exactly one frozen version through this.
+create or replace function public.get_shared_report(p_token text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare s public.report_shares; v public.report_versions; d public.report_docs; company jsonb;
+begin
+  select * into s from public.report_shares where token = p_token;
+  if s.token is null or s.revoked_at is not null or (s.expires_at is not null and s.expires_at < now()) then
+    return null;
+  end if;
+  update public.report_shares set views = views + 1 where token = p_token;
+  select * into v from public.report_versions where id = s.version_id;
+  select * into d from public.report_docs where id = v.doc_id;
+  select value into company from public.settings where key = 'company';
+  return jsonb_build_object('kind', d.kind, 'period_key', d.period_key, 'version', v.version, 'label', v.label,
+    'created_at', v.created_at, 'overrides', v.overrides, 'options', v.options, 'snapshot', v.snapshot, 'company', company);
+end $$;
+grant execute on function public.get_shared_report(text) to anon, authenticated;
+
+-- ── Background plumbing ─────────────────────────────────────────
+create extension if not exists pg_cron;
+create extension if not exists pg_net;
+
+-- Private config (not exposed through the API). Fill after deploy:
+--   insert into private.config values ('functions_url','https://<ref>.supabase.co/functions/v1'),('cron_secret','<random>')
+--   on conflict (key) do update set value = excluded.value;
+create schema if not exists private;
+create table if not exists private.config (key text primary key, value text not null);
+revoke all on schema private from public, anon, authenticated;
+
+create or replace function private.cfg(p_key text) returns text language sql stable security definer set search_path = private as $$
+  select value from private.config where key = p_key
+$$;
+
+-- Wake a worker (fire-and-forget HTTP call to the agent-worker Edge Function).
+create or replace function public.kick_worker(p_task uuid default null) returns void
+language plpgsql security definer set search_path = public as $$
+declare v_url text := private.cfg('functions_url'); v_secret text := private.cfg('cron_secret');
+begin
+  if v_url is null or v_secret is null then return; end if;
+  perform net.http_post(
+    url := v_url || '/agent-worker',
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-kibo-cron', v_secret),
+    body := jsonb_build_object('task_id', p_task),
+    timeout_milliseconds := 2000);
+end $$;
+revoke execute on function public.kick_worker(uuid) from public, anon, authenticated;
+
+-- New task → wake a worker immediately.
+create or replace function public.on_task_queued() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if new.status = 'queued' and new.run_after <= now() then perform public.kick_worker(new.id); end if;
+  return new;
+end $$;
+create trigger agent_tasks_kick after insert on public.agent_tasks for each row execute function public.on_task_queued();
+
+-- Scheduled report drafts: enqueue a worker task per due schedule.
+create or replace function public.run_report_schedules() returns int
+language plpgsql security definer set search_path = public as $$
+declare s public.report_schedules; n int := 0; v_period text; d date := (now() at time zone 'utc')::date;
+begin
+  for s in select * from public.report_schedules
+            where enabled and extract(day from d) = day_of_month and extract(hour from now() at time zone 'utc') = hour_utc
+              and (last_run_at is null or last_run_at < date_trunc('day', now())) loop
+    v_period := case s.kind
+      when 'month' then to_char(d - interval '1 month', 'YYYY-MM')
+      when 'quarter' then to_char(d - interval '3 month', 'YYYY') || '-Q' || extract(quarter from d - interval '3 month')
+      else to_char(d - interval '1 year', 'YYYY') end;
+    -- only run quarter/year schedules at the start of the period
+    continue when s.kind = 'quarter' and extract(month from d)::int not in (1, 4, 7, 10);
+    continue when s.kind = 'year' and extract(month from d)::int <> 1;
+    insert into public.agent_tasks (user_id, title, goal, tools, input, priority)
+    values (s.owner_id, 'Brouillon du rapport ' || v_period,
+            'Prépare le brouillon du rapport ' || s.kind || ' ' || v_period || ' : vérifie les données manquantes, rédige les analyses de chaque section à partir des chiffres, puis enregistre une version brouillon.',
+            array['kpi_query','kpi_compare','kpi_trend','records_find','data_quality_check','report_get','report_section_update','report_version_save'],
+            jsonb_build_object('kind', s.kind, 'period_key', v_period, 'source', 'schedule'), 1);
+    update public.report_schedules set last_run_at = now() where id = s.id;
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+-- Cron jobs: reap dead workers + wake idle queue every minute; schedules hourly.
+select cron.schedule('kibo-reap-tasks', '* * * * *', $$
+  select public.reap_tasks();
+  select public.kick_worker(null) where exists (select 1 from public.agent_tasks where status = 'queued' and run_after <= now());
+$$);
+select cron.schedule('kibo-report-schedules', '5 * * * *', $$ select public.run_report_schedules(); $$);
+select cron.schedule('kibo-expire-actions', '*/15 * * * *', $$
+  update public.agent_actions set status = 'expired' where status = 'pending' and created_at < now() - interval '7 days';
+$$);
+
+-- Live report edits (agent → open report pages)
+alter publication supabase_realtime add table public.report_docs;
+
+
+------------------------------------------------------------------------------
+-- FILE: supabase/migrations/20261125000004_grants.sql
+------------------------------------------------------------------------------
+
+-- New Supabase projects do not expose migration-created tables to the API roles by default.
+-- Grant table privileges explicitly; row level security (enabled on every table) still decides
+-- which rows each user can read or write.
+
+grant usage on schema public to authenticated, service_role;
+
+grant select, insert, update, delete on all tables in schema public to authenticated;
+grant all on all tables in schema public to service_role;
+grant usage, select on all sequences in schema public to authenticated, service_role;
+
+-- Functions: authenticated callers need the RLS helpers and the user-facing RPCs.
+grant execute on function
+  public.has_perm(text), public.has_perm_for(uuid, text), public.perms_of(uuid), public.entity_allowed(text),
+  public.undo_change(bigint), public.undo_action(uuid), public.cancel_task(uuid), public.retry_task(uuid),
+  public.report_save_version(uuid, text, jsonb, text, text), public.get_shared_report(text)
+  to authenticated;
+grant execute on all functions in schema public to service_role;
+
+-- Keep future objects consistent.
+alter default privileges in schema public grant select, insert, update, delete on tables to authenticated;
+alter default privileges in schema public grant all on tables to service_role;
+alter default privileges in schema public grant usage, select on sequences to authenticated, service_role;
+
+
+------------------------------------------------------------------------------
+-- FILE: supabase/migrations/20261125000005_user_prefs.sql
+------------------------------------------------------------------------------
+
+-- Per-user preferences (dashboard layout: which KPI tiles and charts are shown).
+create table public.user_prefs (
+  user_id    uuid primary key references auth.users (id) on delete cascade default auth.uid(),
+  dashboard  jsonb not null default '{}',
+  updated_at timestamptz not null default now()
+);
+alter table public.user_prefs enable row level security;
+create policy user_prefs_own on public.user_prefs for all to authenticated
+  using (user_id = auth.uid()) with check (user_id = auth.uid());
+grant select, insert, update, delete on public.user_prefs to authenticated;
+grant all on public.user_prefs to service_role;
+
+-- Agent policy default for the new post-editing tool (same as report text edits).
+insert into public.agent_tool_policies (role_id, tool, mode) values (null, 'report_post_update', 'auto')
+on conflict do nothing;
+
+
+------------------------------------------------------------------------------
+-- FILE: supabase/migrations/20261125000006_agent_usage.sql
+------------------------------------------------------------------------------
+
+-- AI usage ledger: one row per Claude call made through OpenRouter (agent, workers, thread summaries).
+-- Cost = OpenRouter credits charged (cost_usd) + what the provider billed on the BYOK key (upstream_cost_usd).
+create table public.agent_usage (
+  id                 bigint generated always as identity primary key,
+  created_at         timestamptz not null default now(),
+  user_id            uuid references auth.users (id) on delete set null,
+  thread_id          uuid references public.agent_threads (id) on delete set null,
+  task_id            uuid references public.agent_tasks (id) on delete set null,
+  source             text not null check (source in ('master','worker','summary')),
+  model              text not null,
+  generation_id      text,
+  prompt_tokens      int not null default 0,
+  completion_tokens  int not null default 0,
+  cached_tokens      int not null default 0,
+  cache_write_tokens int not null default 0,
+  reasoning_tokens   int not null default 0,
+  cost_usd           numeric(14,8),          -- OpenRouter credits (0 for BYOK calls within the free quota)
+  upstream_cost_usd  numeric(14,8),          -- billed by Anthropic on the BYOK key
+  byok               boolean not null default false
+);
+create index agent_usage_created_idx on public.agent_usage (created_at desc);
+create index agent_usage_user_idx on public.agent_usage (user_id, created_at desc);
+
+alter table public.agent_usage enable row level security;
+-- everyone sees their own consumption; admins (settings.write) see the whole workspace
+create policy agent_usage_read on public.agent_usage for select to authenticated
+  using (user_id = auth.uid() or public.has_perm('settings.write'));
+grant select on public.agent_usage to authenticated;
+grant all on public.agent_usage to service_role;
+
+-- History before the ledger: replies of the agent that kept their (summed) token counts; cost unknown.
+insert into public.agent_usage (created_at, user_id, thread_id, source, model, prompt_tokens, completion_tokens, cost_usd)
+select m.created_at, t.user_id, m.thread_id, 'master', coalesce(m.model, 'anthropic/claude-opus-5.5'),
+       coalesce((m.usage->>'prompt_tokens')::numeric, 0)::int, coalesce((m.usage->>'completion_tokens')::numeric, 0)::int, null
+from public.agent_messages m join public.agent_threads t on t.id = m.thread_id
+where m.usage ? 'prompt_tokens';
+
+-- Aggregates for the "Consommation IA" settings tab (security invoker: RLS decides which rows count).
+create or replace function public.agent_usage_stats(p_days int default 30)
+returns jsonb language sql stable security invoker set search_path = public as $$
+  with u as (
+    select a.*, coalesce(a.cost_usd, 0) + coalesce(a.upstream_cost_usd, 0) as total_cost,
+           (a.cost_usd is null and a.upstream_cost_usd is null) as unpriced
+    from public.agent_usage a
+    where p_days is null or a.created_at >= now() - make_interval(days => p_days)
+  )
+  select jsonb_build_object(
+    'totals', (select jsonb_build_object(
+        'calls', count(*), 'prompt', coalesce(sum(prompt_tokens), 0), 'completion', coalesce(sum(completion_tokens), 0),
+        'cached', coalesce(sum(cached_tokens), 0), 'reasoning', coalesce(sum(reasoning_tokens), 0),
+        'cost', coalesce(sum(total_cost), 0), 'openrouter', coalesce(sum(cost_usd), 0), 'upstream', coalesce(sum(upstream_cost_usd), 0),
+        'unpriced', count(*) filter (where unpriced), 'threads', count(distinct thread_id), 'tasks', count(distinct task_id)) from u),
+    'by_day', coalesce((select jsonb_agg(d order by d->>'day') from (
+        select jsonb_build_object('day', to_char(date_trunc('day', created_at at time zone 'Europe/Paris'), 'YYYY-MM-DD'),
+          'cost', sum(total_cost), 'prompt', sum(prompt_tokens), 'completion', sum(completion_tokens), 'calls', count(*)) d
+        from u group by date_trunc('day', created_at at time zone 'Europe/Paris')) x), '[]'::jsonb),
+    'by_model', coalesce((select jsonb_agg(d order by (d->>'cost')::numeric desc) from (
+        select jsonb_build_object('model', model, 'calls', count(*), 'prompt', sum(prompt_tokens), 'completion', sum(completion_tokens),
+          'cached', sum(cached_tokens), 'cost', sum(total_cost)) d from u group by model) x), '[]'::jsonb),
+    'by_source', coalesce((select jsonb_agg(d order by (d->>'cost')::numeric desc) from (
+        select jsonb_build_object('source', source, 'calls', count(*), 'prompt', sum(prompt_tokens), 'completion', sum(completion_tokens),
+          'cost', sum(total_cost)) d from u group by source) x), '[]'::jsonb),
+    'by_user', coalesce((select jsonb_agg(d order by (d->>'cost')::numeric desc) from (
+        select jsonb_build_object('user_id', u.user_id, 'name', coalesce(nullif(p.full_name, ''), p.email, 'Utilisateur supprimé'), 'calls', count(*),
+          'tokens', sum(u.prompt_tokens + u.completion_tokens), 'cost', sum(u.total_cost)) d
+        from u left join public.profiles p on p.id = u.user_id group by u.user_id, p.full_name, p.email) x), '[]'::jsonb)
+  )
+$$;
+grant execute on function public.agent_usage_stats(int) to authenticated;
+
+==============================================================================
+END
+==============================================================================
