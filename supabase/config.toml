@@ -1,0 +1,12 @@
+# Minimal Supabase CLI config (project ref comes from `supabase link`).
+project_id = "kibo-kpi-studio"
+
+[functions.agent-master]
+verify_jwt = true
+
+[functions.agent-actions]
+verify_jwt = true
+
+# Called by pg_net / cron with the x-kibo-cron shared secret instead of a user JWT.
+[functions.agent-worker]
+verify_jwt = false

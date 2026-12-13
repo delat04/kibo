@@ -1,0 +1,11 @@
+{
+  // Cloudflare Workers static assets (the current home of Cloudflare Pages).
+  // The SPA is served from ./dist; unknown paths fall back to index.html.
+  // Deploy: npm run deploy
+  "name": "kibo-kpi-studio",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
+  }
+}

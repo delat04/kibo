@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+.wrangler/
+supabase/.temp/
+supabase/.branches/
+
+# Commercial font (licence): add your own copy locally, never commit it
+public/fonts/Aeonik-*.ttf
