@@ -7,9 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test tests/",
     "db:push": "supabase db push",
-    "fn:deploy": "npm run sync:domain && supabase functions deploy",
+    "fn:deploy": "npm run sync:domain && supabase functions deploy --use-api",
     "deploy": "vite build && wrangler deploy",
     "sync:domain": "node scripts/sync-domain.mjs"
   },

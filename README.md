@@ -2,6 +2,8 @@
 
 Marketing and design KPI platform for the KIBO group: Vue 3, Pinia, Supabase (database, auth, Edge Functions, cron) and Cloudflare Workers static assets. It has an agentic layer with a master and workers, running on Claude through OpenRouter.
 
+**New here?** Follow [docs/GUIDE.md](docs/GUIDE.md): install, run locally, set up Supabase, the AI agent and Cloudflare, then deploy and keep developing. Every table and SQL function is listed in [docs/supabase-setup.txt](docs/supabase-setup.txt).
+
 ```
 src/
   domain/        KPI engine (pure JS, shared with the Edge Functions)
